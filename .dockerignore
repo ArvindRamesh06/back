@@ -1,0 +1,8 @@
+node_modules
+coverage
+.git
+.gitignore
+Dockerfile
+Jenkinsfile
+*.log
+npm-debug.log

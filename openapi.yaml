@@ -1,0 +1,2099 @@
+openapi: 3.1.0
+
+info:
+  title: Softknack Lead Capture API
+  version: 1.0.0
+  description: |
+    Multi-tenant lead capture service. Each client website has its own API key.
+    The key controls allowed origins, rate limits, CRM config, and registered
+    form schemas.
+
+    ---
+
+    ## Website Onboarding
+
+    **Step 1 — Provision the website** (`POST /admin/websites`)
+
+    Call this once per client website using the `x-admin-secret` header (the
+    `ADMIN_SECRET` env var on your server). Returns a one-time API key — copy
+    it immediately, it is never stored in plaintext.
+
+    **Step 2 — Register form sources** (`POST /admin/forms`)
+
+    Before any leads can be submitted, each form/page on the client site must
+    be registered. This binds a `source` name to an optional `custom_data`
+    schema and prevents unrecognised sources from writing to the database.
+
+    **Step 3 — Start capturing leads** (`POST /lead`)
+
+    Use the API key from Step 1 as the `x-api-key` header on every form
+    submission. Include any custom fields inside the `custom_data` object
+    alongside the base contact fields.
+
+    ---
+
+    ## Authentication
+
+    | Endpoint | Header required |
+    |----------|----------------|
+    | `GET /country-codes` | None |
+    | `POST /admin/websites` | `x-admin-secret` |
+    | `GET /admin/websites` | `x-admin-secret` |
+    | `PUT /admin/websites/{id}` | `x-admin-secret` |
+    | `POST /admin/forms` | `x-admin-secret` |
+    | `GET /admin/forms` | `x-admin-secret` |
+    | `PUT /admin/forms/{source}` | `x-admin-secret` |
+    | `DELETE /admin/forms/{source}` | `x-admin-secret` |
+    | `GET /admin/leads` | `x-admin-secret` |
+    | `GET /admin/leads/{id}` | `x-admin-secret` |
+    | `POST /lead` | `x-api-key` |
+    | `POST /newsletter` | `x-api-key` |
+    | `POST /newsletter/unsubscribe` | `x-api-key` |
+
+    ---
+
+    ## Lead fields — two layers
+
+    Every lead submission has **two distinct layers of fields**:
+
+    ### Layer 1 — Base contact fields (always mandatory, platform-enforced)
+    These fields are **always required** on every `POST /lead`, regardless of
+    which form source is used. They are never configurable via `POST /admin/forms`.
+
+    | Field | Type | Rule |
+    |-------|------|------|
+    | `firstName` | string | min 2 chars |
+    | `lastName` | string | min 1 char |
+    | `email` | string (email) | unique per source+website |
+    | `phone` | string | exactly 10 digits, unique per source+website |
+
+    Optional base fields: `country_code` (default `+91`), `source` (must be
+    a registered form source), `device_type`.
+
+    ### Layer 2 — Custom fields (`custom_data`, per-form configurable)
+    These are defined **per form source** using `POST /admin/forms → fields`.
+    They are validated against the registered schema on every `POST /lead`
+    submission. Unknown keys are rejected, types are checked, and required
+    flags are enforced.
+
+    `custom_data` schema lookup:
+    `leads.website_id → api_keys → settings.forms[leads.source].fields`
+
+    > **Common mistake:** forgetting that `firstName`, `lastName`, `email`,
+    > and `phone` are always required even when no `fields` are registered for
+    > a form source. `POST /admin/forms` only controls `custom_data` — it does
+    > not affect base contact field requirements.
+
+    ---
+
+    ## Custom data & form schemas
+
+    `custom_data` is a free-form JSONB column on every lead. The shape is
+    defined per-source in `api_keys.settings.forms[source].fields`. Validation
+    is strict — unknown keys are rejected, types are checked, required fields
+    are enforced.
+
+    Schema lookup: `leads.website_id → api_keys → settings.forms[leads.source]`
+
+servers:
+  - url: http://localhost:5001
+    description: Local development
+  - url: https://api.yourdomain.com
+    description: Production
+
+# ─── Security Schemes ────────────────────────────────────────────────────────
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: >
+        Per-website API key. SHA-256 hash stored in the database.
+        Pass the raw key — the server hashes it on each request.
+
+    AdminSecretAuth:
+      type: apiKey
+      in: header
+      name: x-admin-secret
+      description: >
+        Operator secret for provisioning new websites. Must match the
+        ADMIN_SECRET environment variable on the server.
+
+  # ─── Reusable Schemas ──────────────────────────────────────────────────────
+
+  schemas:
+
+    # ── Shared response envelopes ─────────────────────────────────────────────
+
+    SuccessEnvelope:
+      type: object
+      required: [status, message]
+      properties:
+        status:
+          type: string
+          enum: [success]
+        message:
+          type: string
+
+    ErrorEnvelope:
+      type: object
+      required: [status, message, code]
+      properties:
+        status:
+          type: string
+          enum: [error]
+        message:
+          type: string
+          description: Human-readable error description.
+        code:
+          type: string
+          description: Machine-readable error code.
+          examples:
+            - INVALID_INPUT
+            - INVALID_EMAIL
+            - UNREGISTERED_SOURCE
+            - SCHEMA_VIOLATION
+            - DUPLICATE_LEAD
+            - DUPLICATE_WEBSITE
+            - ALREADY_SUBSCRIBED
+            - NOT_FOUND
+            - FORM_NOT_FOUND
+            - FORM_ALREADY_EXISTS
+            - INVALID_TOKEN
+            - UNAUTHORIZED
+            - ADMIN_NOT_CONFIGURED
+            - INTERNAL_ERROR
+
+    # ── Website / API key ─────────────────────────────────────────────────────
+
+    WebsiteSettings:
+      type: object
+      description: >
+        Per-website configuration stored in the `settings` JSONB column on
+        `api_keys`. Contains three optional top-level keys:
+
+        - `crm` — dedicated Zoho CRM credentials. If omitted, the server
+          falls back to global `ZOHO_*` env vars.
+        - `email` — dedicated SMTP configuration for outbound emails (welcome,
+          unsubscribe). If omitted, the server falls back to global `SMTP_*` env vars.
+        - `forms` — read-only map of registered form sources and their
+          `custom_data` schemas. Populated exclusively by `POST /admin/forms`;
+          cannot be set directly when creating a website.
+      properties:
+        crm:
+          type: object
+          description: Dedicated Zoho CRM credentials for this website.
+          required: [client_id, client_secret, refresh_token]
+          properties:
+            provider:
+              type: string
+              default: zoho
+            datacenter:
+              type: string
+              enum: [in, com, eu, com.au]
+              default: in
+              description: >
+                Zoho datacenter region.
+                `in` = India, `com` = US/global, `eu` = Europe, `com.au` = Australia.
+            client_id:
+              type: string
+            client_secret:
+              type: string
+            refresh_token:
+              type: string
+        email:
+          type: object
+          description: Dedicated SMTP configuration for outbound emails.
+          required: [host, user, pass]
+          properties:
+            host:
+              type: string
+              examples:
+                - smtp.acmecorp.com
+            port:
+              type: integer
+              default: 587
+            secure:
+              type: boolean
+              default: false
+              description: Use TLS (`true`) or STARTTLS (`false`).
+            user:
+              type: string
+            pass:
+              type: string
+            from_name:
+              type: string
+              examples:
+                - "Acme Support"
+            from_address:
+              type: string
+              format: email
+              examples:
+                - support@acmecorp.com
+        forms:
+          type: object
+          readOnly: true
+          description: >
+            Map of registered form sources → schema. Populated via
+            `POST /admin/forms`. Cannot be set on website creation.
+          additionalProperties:
+            type: object
+            properties:
+              label:
+                type: string
+              fields:
+                type: array
+                items:
+                  $ref: '#/components/schemas/FormField'
+
+    CreateWebsiteRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+          description: >
+            Human-readable name for this website/client. Must be unique
+            across all websites on this server.
+          examples:
+            - "Acme Corp"
+        origins:
+          type: array
+          items:
+            type: string
+            format: uri
+          default: ["http://localhost:5001"]
+          description: >
+            Allowed CORS origins (scheme + host + optional port, no paths).
+            Requests from unlisted origins are blocked with `403 Forbidden`.
+            Use `["*"]` to allow any origin (dev/server-to-server only).
+          examples:
+            - ["https://acmecorp.com"]
+        rate_limit:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 60
+          description: Maximum requests per minute for this API key.
+          examples:
+            - 60
+        settings:
+          $ref: '#/components/schemas/WebsiteSettings'
+          description: >
+            Optional per-website overrides for CRM and email integrations.
+            Omit entirely to use the server's global `ZOHO_*` and `SMTP_*`
+            environment variables. The `forms` key within settings is
+            read-only and cannot be set here — use `POST /admin/forms`.
+
+    CreateWebsiteResponse:
+      type: object
+      properties:
+        api_key:
+          type: string
+          description: >
+            Raw API key — shown exactly once. Store it securely.
+            Only the SHA-256 hash is kept in the database.
+          examples:
+            - "pk_live_a1b2c3d4e5f6..."
+        website:
+          type: object
+          properties:
+            id:
+              type: integer
+            website_name:
+              type: string
+            allowed_origins:
+              type: array
+              items:
+                type: string
+            rate_limit:
+              type: integer
+            is_active:
+              type: boolean
+            settings:
+              $ref: '#/components/schemas/WebsiteSettings'
+              description: >
+                The stored settings object. `crm` and `email` are only present
+                if they were provided in the request. `forms` is initially
+                empty (`{}`) and is populated via `POST /admin/forms`.
+            created_at:
+              type: string
+              format: date-time
+
+    WebsiteRecord:
+      type: object
+      properties:
+        id:
+          type: integer
+        website_name:
+          type: string
+        allowed_origins:
+          type: array
+          items:
+            type: string
+        rate_limit:
+          type: integer
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    UpdateWebsiteRequest:
+      type: object
+      description: All fields optional. At least one must be provided.
+      properties:
+        origins:
+          type: array
+          items:
+            type: string
+          description: >
+            Replacement list of allowed CORS origins. Replaces the entire
+            existing list. Use `["*"]` to allow any origin.
+        rate_limit:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          description: New max requests per minute for this API key.
+        is_active:
+          type: boolean
+          description: Set to `false` to disable the website's API key without deleting it.
+        settings:
+          $ref: '#/components/schemas/WebsiteSettings'
+          description: Replacement settings object. Replaces the entire existing settings.
+
+    # ── Lead ──────────────────────────────────────────────────────────────────
+
+    Lead:
+      type: object
+      description: A captured lead row as stored in the database.
+      properties:
+        id:
+          type: integer
+        website_id:
+          type: [integer, 'null']
+          description: FK → api_keys.id (tenant identifier).
+        first_name:
+          type: string
+        last_name:
+          type: string
+        country_code:
+          type: string
+          default: "+91"
+          examples:
+            - "+91"
+        phone:
+          type: string
+          examples:
+            - "9876543210"
+        email:
+          type: string
+          format: email
+        source:
+          type: string
+          description: >
+            Form source identifier. Must be registered via POST /admin/forms
+            before leads with this source can be submitted.
+          examples:
+            - "contact-form"
+        device_type:
+          type: [string, 'null']
+          examples:
+            - "Mobile"
+        ip_address:
+          type: [string, 'null']
+        country:
+          type: [string, 'null']
+        region:
+          type: [string, 'null']
+        city:
+          type: [string, 'null']
+        timezone:
+          type: [string, 'null']
+        latitude:
+          type: [number, 'null']
+          format: float
+        longitude:
+          type: [number, 'null']
+          format: float
+        crm_status:
+          type: boolean
+          default: false
+          description: True once the lead has been successfully pushed to the CRM.
+        custom_data:
+          type: object
+          additionalProperties: true
+          description: >
+            Per-source custom fields. Shape defined in
+            api_keys.settings.forms[source].fields for this website.
+          examples:
+            - training_interest: true
+        created_at:
+          type: string
+          format: date-time
+
+    CreateLeadRequest:
+      type: object
+      description: >
+        Lead submission payload. Contains two categories of fields:
+        (1) **Base contact fields** — `firstName`, `lastName`, `email`, `phone`
+        are always required and validated by the platform on every submission.
+        (2) **Custom fields** — any additional fields defined in the form's
+        registered schema (`POST /admin/forms → fields`) must be sent nested
+        inside the `custom_data` object.
+      required: [firstName, lastName, email, phone]
+      properties:
+        firstName:
+          type: string
+          minLength: 2
+          examples:
+            - "Amit"
+        lastName:
+          type: string
+          minLength: 1
+          examples:
+            - "Sharma"
+        email:
+          type: string
+          format: email
+          examples:
+            - "amit.sharma@example.com"
+        phone:
+          type: string
+          description: 10-digit phone number (spaces stripped automatically).
+          examples:
+            - "9876543210"
+        country_code:
+          type: string
+          default: "+91"
+          examples:
+            - "+91"
+        source:
+          type: string
+          description: >
+            Must match a registered form source for this website.
+            Use POST /admin/forms to register new sources.
+          examples:
+            - "contact-form"
+        device_type:
+          type: string
+          examples:
+            - "Mobile"
+        custom_data:
+          type: object
+          additionalProperties: true
+          default: {}
+          description: >
+            Per-source custom fields as defined in the form schema registered
+            via `POST /admin/forms → fields`. Unknown keys are rejected with
+            `SCHEMA_VIOLATION` when a schema is registered for the source.
+          examples:
+            - rating: 5
+              notes: "Very interested"
+
+    # ── Newsletter ────────────────────────────────────────────────────────────
+
+    NewsletterSubscribeRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          examples:
+            - "user@example.com"
+        source:
+          type: string
+          description: The page or form that triggered the subscription.
+          examples:
+            - "homepage-footer"
+
+    NewsletterSubscriber:
+      type: object
+      properties:
+        id:
+          type: integer
+        website_id:
+          type: [integer, 'null']
+        email:
+          type: string
+          format: email
+        status:
+          type: string
+          enum: [subscribed, unsubscribed]
+        source:
+          type: array
+          items:
+            type: string
+        subscribed_at:
+          type: string
+          format: date-time
+        unsubscribed_at:
+          type: [string, 'null']
+          format: date-time
+
+    NewsletterUnsubscribeRequest:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          description: Unsubscribe token delivered in the subscriber's welcome email.
+          examples:
+            - "a1b2c3d4e5f6..."
+
+    # ── Admin / Forms ─────────────────────────────────────────────────────────
+
+    FormField:
+      type: object
+      required: [key, type, label]
+      properties:
+        key:
+          type: string
+          maxLength: 50
+          description: >
+            Matches the key used in custom_data on lead submissions.
+          examples:
+            - "rating"
+        type:
+          type: string
+          enum: [text, integer, float, boolean, jsonb]
+          description: |
+            Expected value type for strict validation on submission.
+            | type    | Validates as         |
+            |---------|----------------------|
+            | text    | string               |
+            | integer | integer number       |
+            | float   | any number           |
+            | boolean | true / false         |
+            | jsonb   | object or array      |
+          examples:
+            - "integer"
+        label:
+          type: string
+          maxLength: 255
+          description: Human-readable display name for dashboards.
+          examples:
+            - "Interest Rating"
+        required:
+          type: boolean
+          default: false
+          description: >
+            If true, custom_data on lead submissions must include this key.
+
+    RegisterFormRequest:
+      type: object
+      required: [website_id, source]
+      properties:
+        website_id:
+          type: integer
+          description: >
+            ID of the website (from `POST /admin/websites`) to register this
+            form source for. Required because this endpoint uses `x-admin-secret`
+            (not `x-api-key`), so the tenant must be identified explicitly.
+          examples:
+            - 3
+        source:
+          type: string
+          maxLength: 50
+          pattern: '^[a-zA-Z0-9_-]+$'
+          description: >
+            Unique identifier for this form/page on the website. Must be
+            alphanumeric with hyphens or underscores only (no spaces).
+            This is the value sent as `source` in POST /lead.
+          examples:
+            - "contact-form"
+        label:
+          type: string
+          maxLength: 255
+          description: Human-readable name shown in dashboards.
+          examples:
+            - "Main Contact Form"
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/FormField'
+          default: []
+          description: >
+            Defines the validation schema for the `custom_data` object on leads
+            from this source. If empty (or omitted), no `custom_data` validation
+            is applied and any object is accepted.
+
+            **Important:** these fields only govern `custom_data`. The base
+            contact fields (`firstName`, `lastName`, `email`, `phone`) are
+            always required on `POST /lead` and are not configurable here.
+          examples:
+            - - key: rating
+                type: integer
+                label: "Interest Rating"
+                required: false
+              - key: notes
+                type: text
+                label: "Notes"
+                required: false
+
+    RegisterFormResponse:
+      type: object
+      properties:
+        source:
+          type: string
+          description: The registered form source identifier.
+        schema:
+          type: object
+          description: The stored form schema including auto-injected core fields.
+          properties:
+            label:
+              type: string
+            core_fields:
+              type: array
+              description: >
+                Platform-level fields automatically injected into every form
+                schema. These are always present and cannot be removed.
+                Includes `firstName`, `lastName`, `email`, `phone`,
+                `country_code`.
+              items:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  type:
+                    type: string
+                  label:
+                    type: string
+                  required:
+                    type: boolean
+                  default:
+                    type: string
+            fields:
+              type: array
+              description: User-defined custom fields for this form source.
+              items:
+                $ref: '#/components/schemas/FormField'
+        website_id:
+          type: integer
+          description: ID of the website this form was registered for.
+        website:
+          type: string
+          description: Name of the website this form was registered for.
+
+    # ── Country Code ──────────────────────────────────────────────────────────
+
+    CountryCode:
+      type: object
+      properties:
+        country:
+          type: string
+          description: ISO 3166-1 alpha-2 country code.
+          examples:
+            - "IN"
+        name:
+          type: string
+          description: Full English country name.
+          examples:
+            - "India"
+        code:
+          type: string
+          description: Phone dial code with leading +.
+          examples:
+            - "+91"
+        flag:
+          type: string
+          description: Unicode flag emoji for this country.
+          examples:
+            - "🇮🇳"
+
+  # ─── Reusable Responses ────────────────────────────────────────────────────
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid API key.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Missing x-api-key header"
+                code: INTERNAL_ERROR
+
+    Forbidden:
+      description: API key inactive or origin not allowed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Origin not allowed"
+                code: INTERNAL_ERROR
+
+    TooManyRequests:
+      description: Rate limit exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Too many requests, please try again later."
+                code: INTERNAL_ERROR
+
+    InternalError:
+      description: Unexpected server error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Internal Server Error"
+                code: SERVER_ERROR
+
+    AdminNotConfigured:
+      description: ADMIN_SECRET not configured on the server.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Admin endpoint is not configured on this server."
+                code: ADMIN_NOT_CONFIGURED
+
+    RateLimited:
+      description: Rate limit exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Too many requests, please try again later."
+                code: RATE_LIMITED
+
+    NotFound:
+      description: Resource not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            default:
+              value:
+                status: error
+                message: "Not found."
+                code: NOT_FOUND
+
+# ─── Global security (overridden per-operation where needed) ──────────────────
+
+security:
+  - ApiKeyAuth: []
+
+# ─── Paths ────────────────────────────────────────────────────────────────────
+
+paths:
+
+  # ── GET /country-codes ────────────────────────────────────────────────────
+
+  /country-codes:
+    get:
+      tags: [Public]
+      summary: List all country dial codes
+      description: |
+        Returns all countries with ISO code, full name, phone dial code, and
+        Unicode flag emoji. No API key required. Use to populate phone
+        country-code dropdowns.
+
+        **Caching:** Full list responses include `Cache-Control: max-age=86400`
+        (24 h) and `ETag` headers. Send `If-None-Match` with the ETag on
+        subsequent requests to receive `304 Not Modified` and avoid
+        re-downloading the full list. Caching is disabled when `search` is used.
+      security: []
+      operationId: getCountryCodes
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >
+            Optional filter. Case-insensitive partial match against country name
+            or ISO code (e.g. `?search=india` or `?search=IN`).
+          examples:
+            byName:
+              summary: Filter by country name
+              value: india
+            byCode:
+              summary: Filter by ISO code
+              value: IN
+      responses:
+        '200':
+          description: Array of country code objects (filtered if `search` was provided).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CountryCode'
+              examples:
+                default:
+                  value:
+                    - country: IN
+                      name: "India"
+                      code: "+91"
+                      flag: "🇮🇳"
+                    - country: US
+                      name: "United States"
+                      code: "+1"
+                      flag: "🇺🇸"
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── POST /admin/websites ──────────────────────────────────────────────────
+
+  /admin/websites:
+    post:
+      tags: [Admin]
+      summary: Provision a new website and generate its API key
+      description: |
+        Creates a new website entry and returns a one-time API key.
+
+        **Authentication**: `x-admin-secret` header (the `ADMIN_SECRET` env var).
+        This endpoint sits outside the normal `x-api-key` middleware — it is the
+        mechanism *for creating* API keys.
+
+        **The `api_key` in the response is shown exactly once** — it is never
+        stored in plaintext. Store it securely immediately.
+
+        **Optional config blocks:**
+        - `crm` — dedicated Zoho CRM credentials. Omit to use global `ZOHO_*` env vars.
+        - `email` — dedicated SMTP for outbound emails. Omit to use global `SMTP_*` env vars.
+
+        Next step: register form sources with `POST /admin/forms`.
+      operationId: createWebsite
+      security:
+        - AdminSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWebsiteRequest'
+            examples:
+              minimal:
+                summary: Name + origins only (uses global env vars for Zoho + SMTP)
+                value:
+                  name: "Acme Corp"
+                  origins: ["https://acmecorp.com"]
+              withCrm:
+                summary: With dedicated Zoho CRM credentials
+                value:
+                  name: "Client B"
+                  origins: ["https://clientb.com"]
+                  rate_limit: 120
+                  settings:
+                    crm:
+                      provider: zoho
+                      datacenter: in
+                      client_id: "1000.XXX"
+                      client_secret: "YYY"
+                      refresh_token: "ZZZ"
+              full:
+                summary: With dedicated Zoho CRM + dedicated SMTP
+                value:
+                  name: "Client C"
+                  origins: ["https://clientc.com"]
+                  settings:
+                    crm:
+                      provider: zoho
+                      datacenter: com
+                      client_id: "1000.XXX"
+                      client_secret: "YYY"
+                      refresh_token: "ZZZ"
+                    email:
+                      host: smtp.clientc.com
+                      port: 587
+                      secure: false
+                      user: notify@clientc.com
+                      pass: "SECRET"
+                      from_name: "ClientC Support"
+                      from_address: support@clientc.com
+      responses:
+        '201':
+          description: Website created. Copy `api_key` now — not shown again.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateWebsiteResponse'
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Website created. Copy the api_key now — it will not be shown again."
+                    data:
+                      api_key: "pk_live_a1b2c3d4e5f6..."
+                      website:
+                        id: 3
+                        website_name: "Acme Corp"
+                        allowed_origins: ["https://acmecorp.com"]
+                        rate_limit: 60
+                        is_active: true
+                        settings: {}
+                        created_at: "2026-02-25T12:00:00.000Z"
+                withSettings:
+                  summary: Response when settings.crm was provided
+                  value:
+                    status: success
+                    message: "Website created. Copy the api_key now — it will not be shown again."
+                    data:
+                      api_key: "pk_live_a1b2c3d4e5f6..."
+                      website:
+                        id: 4
+                        website_name: "Client B"
+                        allowed_origins: ["https://clientb.com"]
+                        rate_limit: 120
+                        is_active: true
+                        settings:
+                          crm:
+                            provider: zoho
+                            datacenter: in
+                            client_id: "1000.XXX"
+                            client_secret: "YYY"
+                            refresh_token: "ZZZ"
+                        created_at: "2026-02-25T12:00:00.000Z"
+        '400':
+          description: Invalid request body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid input: name is required"
+                    code: INVALID_INPUT
+        '409':
+          description: A website with this name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "A website named \"Acme Corp\" already exists (id: 3)."
+                    code: DUPLICATE_WEBSITE
+        '401':
+          description: Missing or invalid x-admin-secret.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Missing or invalid x-admin-secret header."
+                    code: UNAUTHORIZED
+        '503':
+          description: ADMIN_SECRET not configured on the server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Admin endpoint is not configured on this server."
+                    code: ADMIN_NOT_CONFIGURED
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [Admin]
+      summary: List all provisioned websites
+      description: |
+        Returns all websites in the system. Does not expose `key_hash` or
+        plaintext credentials.
+
+        **Authentication**: `x-admin-secret` header.
+      operationId: listWebsites
+      security:
+        - AdminSecretAuth: []
+      responses:
+        '200':
+          description: List of all websites.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          websites:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/WebsiteRecord'
+              examples:
+                default:
+                  value:
+                    status: success
+                    data:
+                      websites:
+                        - id: 1
+                          website_name: "My Marketing Site"
+                          allowed_origins: ["https://mysite.com"]
+                          rate_limit: 60
+                          is_active: true
+                          created_at: "2026-02-25T12:00:00.000Z"
+                        - id: 2
+                          website_name: "Usher Media"
+                          allowed_origins: ["https://www.ushermedia.in", "*"]
+                          rate_limit: 60
+                          is_active: true
+                          created_at: "2026-03-20T09:00:00.000Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/AdminNotConfigured'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── PUT /admin/websites/{id} ──────────────────────────────────────────────
+
+  /admin/websites/{id}:
+    put:
+      tags: [Admin]
+      summary: Update an existing website
+      description: |
+        Updates one or more fields of an existing website. All body fields are
+        optional — only the fields you provide are changed.
+
+        The in-memory API key cache is busted immediately after a successful
+        update, so changes take effect on the next request without a server restart.
+
+        **Authentication**: `x-admin-secret` header.
+      operationId: updateWebsite
+      security:
+        - AdminSecretAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+          description: Integer ID of the website to update
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateWebsiteRequest'
+            examples:
+              origins:
+                summary: Update allowed origins only
+                value:
+                  origins: ["https://acmecorp.com", "http://localhost:3000"]
+              deactivate:
+                summary: Disable the website's API key
+                value:
+                  is_active: false
+              full:
+                summary: Update origins, rate limit, and settings
+                value:
+                  origins: ["https://acmecorp.com"]
+                  rate_limit: 120
+                  settings:
+                    crm:
+                      provider: zoho
+                      datacenter: in
+                      client_id: "1000.XXX"
+                      client_secret: "YYY"
+                      refresh_token: "ZZZ"
+      responses:
+        '200':
+          description: Website updated successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          website:
+                            $ref: '#/components/schemas/WebsiteRecord'
+              examples:
+                default:
+                  value:
+                    status: success
+                    data:
+                      website:
+                        id: 3
+                        website_name: "Acme Corp"
+                        allowed_origins: ["https://acmecorp.com", "http://localhost:3000"]
+                        rate_limit: 60
+                        is_active: true
+                        settings: {}
+                        created_at: "2026-02-25T12:00:00.000Z"
+                        updated_at: "2026-03-20T11:00:00.000Z"
+        '400':
+          description: No fields provided or invalid field values.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid input: At least one field must be provided"
+                    code: INVALID_INPUT
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Website ID does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Website with id 99 not found"
+                    code: NOT_FOUND
+        '503':
+          $ref: '#/components/responses/AdminNotConfigured'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── POST /admin/forms ─────────────────────────────────────────────────────
+  # ── GET  /admin/forms ─────────────────────────────────────────────────────
+
+  /admin/forms:
+    post:
+      tags: [Admin]
+      summary: Register a form source for a website
+      description: |
+        Registers a form source and its optional `custom_data` schema. Must be
+        called before any lead with that `source` value can be submitted.
+
+        **Authentication**: `x-admin-secret` header. `website_id` must be
+        provided in the request body to identify the target website.
+
+        **What this endpoint controls — and what it doesn't:**
+
+        ✅ **Does configure:** validation rules for the `custom_data` JSON object
+        sent on `POST /lead`. Use `fields` to declare which keys are expected,
+        what types they must be, and which are required.
+
+        ❌ **Does NOT configure:** the base contact fields. `firstName`, `lastName`,
+        `email`, and `phone` are **always required** on every `POST /lead` regardless
+        of what is registered here. They are automatically injected as `core_fields`
+        into every form schema — visible in the response.
+
+        **After registration:**
+        - `POST /lead` accepts `source` matching this key.
+        - `custom_data` on those submissions is validated against `fields`.
+        - The API key cache is immediately invalidated — no 10-minute wait.
+
+        **Uniqueness**: same `source` cannot be registered twice per website.
+
+        ### Custom field types
+        | type    | Validates as         |
+        |---------|----------------------|
+        | text    | string               |
+        | integer | integer number       |
+        | float   | any number           |
+        | boolean | true / false         |
+        | jsonb   | object or array      |
+      operationId: registerForm
+      security:
+        - AdminSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterFormRequest'
+            examples:
+              withFields:
+                summary: Form with custom field schema
+                value:
+                  website_id: 3
+                  source: "contact-form"
+                  label: "Contact Form"
+                  fields:
+                    - key: rating
+                      type: integer
+                      label: "Interest Rating"
+                      required: false
+                    - key: notes
+                      type: text
+                      label: "Notes"
+                      required: false
+              referralForm:
+                summary: Referral form with boolean field
+                value:
+                  website_id: 3
+                  source: "Referral-register"
+                  label: "Referral Registration"
+                  fields:
+                    - key: training_interest
+                      type: boolean
+                      label: "Training Interest"
+                      required: false
+              noFields:
+                summary: Simple form (no custom_data validation)
+                value:
+                  website_id: 3
+                  source: "waitlist-form"
+                  label: "Waitlist"
+      responses:
+        '201':
+          description: Form source registered successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RegisterFormResponse'
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Form source 'contact-form' registered for 'Acme Corp'."
+                    data:
+                      source: "contact-form"
+                      schema:
+                        label: "Contact Form"
+                        core_fields:
+                          - key: firstName
+                            type: text
+                            label: "First Name"
+                            required: true
+                          - key: lastName
+                            type: text
+                            label: "Last Name"
+                            required: true
+                          - key: email
+                            type: email
+                            label: "Email Address"
+                            required: true
+                          - key: phone
+                            type: text
+                            label: "Phone Number"
+                            required: true
+                          - key: country_code
+                            type: text
+                            label: "Country Code"
+                            required: false
+                            default: "+91"
+                        fields:
+                          - key: rating
+                            type: integer
+                            label: "Interest Rating"
+                            required: false
+                      website_id: 3
+                      website: "Acme Corp"
+        '400':
+          description: Missing/invalid `website_id`, source name fails regex, or a field definition is malformed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid input: source must be alphanumeric with hyphens or underscores only (no spaces)"
+                    code: INVALID_INPUT
+        '404':
+          description: Website not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Website not found."
+                    code: NOT_FOUND
+        '409':
+          description: Source already registered for this website.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Form source 'contact-form' is already registered for 'Acme Corp'."
+                    code: FORM_ALREADY_EXISTS
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── GET /admin/forms ──────────────────────────────────────────────────────
+
+    get:
+      tags: [Admin]
+      summary: List all registered form sources for a website
+      description: >
+        Returns the full `settings.forms` map for the given website, showing
+        every registered source with its label, `core_fields`, and custom `fields`.
+      operationId: getForms
+      security:
+        - AdminSecretAuth: []
+      parameters:
+        - name: website_id
+          in: query
+          required: true
+          schema:
+            type: integer
+          description: ID of the website to list forms for.
+          examples:
+            default:
+              value: 3
+      responses:
+        '200':
+          description: Form sources retrieved successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          website_id:
+                            type: integer
+                          website_name:
+                            type: string
+                          forms:
+                            type: object
+                            description: >
+                              Map of source name → form schema. Each value has
+                              `label`, `core_fields`, and `fields`.
+                            additionalProperties:
+                              type: object
+                              properties:
+                                label:
+                                  type: string
+                                core_fields:
+                                  type: array
+                                  items:
+                                    type: object
+                                fields:
+                                  type: array
+                                  items:
+                                    $ref: '#/components/schemas/FormField'
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: ""
+                    data:
+                      website_id: 3
+                      website_name: "Acme Corp"
+                      forms:
+                        contact-form:
+                          label: "Contact Form"
+                          core_fields:
+                            - key: firstName
+                              type: text
+                              label: "First Name"
+                              required: true
+                          fields:
+                            - key: rating
+                              type: integer
+                              label: "Interest Rating"
+                              required: false
+        '400':
+          description: Missing or invalid `website_id`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid input: website_id is required."
+                    code: INVALID_INPUT
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── PUT /admin/forms/{source} ──────────────────────────────────────────────
+
+  /admin/forms/{source}:
+    put:
+      tags: [Admin]
+      summary: Update a registered form source
+      description: >
+        Updates the `label` and/or `fields` of an existing form source.
+        At least one of `label` or `fields` must be provided. Merges the
+        update into the existing schema — unspecified keys are preserved.
+        Invalidates the API key cache immediately.
+      operationId: updateForm
+      security:
+        - AdminSecretAuth: []
+      parameters:
+        - name: source
+          in: path
+          required: true
+          schema:
+            type: string
+          description: The form source identifier to update.
+          examples:
+            default:
+              value: "contact-form"
+        - name: website_id
+          in: query
+          required: true
+          schema:
+            type: integer
+          description: ID of the website that owns this form source.
+          examples:
+            default:
+              value: 3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: At least one of `label` or `fields` must be provided.
+              properties:
+                label:
+                  type: string
+                  maxLength: 255
+                  description: New human-readable name for the form source.
+                  examples:
+                    - "Updated Contact Form"
+                fields:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/FormField'
+                  description: >
+                    New custom field definitions. Replaces the existing
+                    `fields` array entirely (core_fields are never replaced).
+            examples:
+              updateLabel:
+                summary: Update label only
+                value:
+                  label: "Updated Contact Form"
+              updateFields:
+                summary: Replace custom fields
+                value:
+                  fields:
+                    - key: score
+                      type: integer
+                      label: "Interest Score"
+                      required: true
+              updateBoth:
+                summary: Update label and fields
+                value:
+                  label: "New Form Name"
+                  fields:
+                    - key: notes
+                      type: text
+                      label: "Notes"
+                      required: false
+      responses:
+        '200':
+          description: Form source updated successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          source:
+                            type: string
+                          schema:
+                            $ref: '#/components/schemas/RegisterFormResponse/properties/schema'
+                          website_id:
+                            type: integer
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Form source 'contact-form' updated."
+                    data:
+                      source: "contact-form"
+                      schema:
+                        label: "Updated Contact Form"
+                        fields:
+                          - key: score
+                            type: integer
+                            label: "Interest Score"
+                            required: true
+                      website_id: 3
+        '400':
+          description: Missing `website_id`, missing both `label` and `fields`, or a field definition is malformed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid input: website_id is required."
+                    code: INVALID_INPUT
+        '404':
+          description: Form source not found for this website.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Form source 'contact-form' is not registered for 'Acme Corp'."
+                    code: FORM_NOT_FOUND
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    delete:
+      tags: [Admin]
+      summary: Delete a registered form source
+      description: >
+        Removes a form source and its schema from `settings.forms`. After
+        deletion, `POST /lead` will reject submissions with this `source`
+        value (`UNREGISTERED_SOURCE`). Invalidates the API key cache immediately.
+
+        **Warning:** This is irreversible. Any leads already captured with this
+        source retain their `custom_data` but new submissions will be blocked.
+      operationId: deleteForm
+      security:
+        - AdminSecretAuth: []
+      parameters:
+        - name: source
+          in: path
+          required: true
+          schema:
+            type: string
+          description: The form source identifier to delete.
+          examples:
+            default:
+              value: "contact-form"
+        - name: website_id
+          in: query
+          required: true
+          schema:
+            type: integer
+          description: ID of the website that owns this form source.
+          examples:
+            default:
+              value: 3
+      responses:
+        '200':
+          description: Form source deleted successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          source:
+                            type: string
+                          website_id:
+                            type: integer
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Form source 'contact-form' has been removed."
+                    data:
+                      source: "contact-form"
+                      website_id: 3
+        '400':
+          description: Missing or invalid `website_id`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid input: website_id is required."
+                    code: INVALID_INPUT
+        '404':
+          description: Form source not found for this website.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Form source 'contact-form' is not registered for 'Acme Corp'."
+                    code: FORM_NOT_FOUND
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── GET /admin/leads ───────────────────────────────────────────────────────
+
+  /admin/leads:
+    get:
+      tags: [Admin]
+      summary: List all leads
+      description: |
+        Returns all captured leads, newest first. Filter to a specific website
+        using the `website_id` query parameter. Protected by `x-admin-secret`.
+      operationId: listLeads
+      security:
+        - AdminSecretAuth: []
+      parameters:
+        - name: website_id
+          in: query
+          required: false
+          schema:
+            type: integer
+          description: Filter leads to a specific website ID.
+          examples:
+            default:
+              value: 3
+      responses:
+        '200':
+          description: Array of lead objects
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    examples:
+                      - success
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Lead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── GET /admin/leads/:id ───────────────────────────────────────────────────
+
+  /admin/leads/{id}:
+    get:
+      tags: [Admin]
+      summary: Get a single lead by ID
+      description: |
+        Returns a single lead by its ID. Pass `website_id` to scope the lookup
+        to a specific website — requests for a lead belonging to a different
+        website return `404` (indistinguishable from not found).
+      operationId: getLead
+      security:
+        - AdminSecretAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+          description: The lead ID.
+          examples:
+            default:
+              value: 42
+        - name: website_id
+          in: query
+          required: false
+          schema:
+            type: integer
+          description: Scope lookup to a specific website for tenant safety.
+          examples:
+            default:
+              value: 3
+      responses:
+        '200':
+          description: Single lead object
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    examples:
+                      - success
+                  data:
+                    $ref: '#/components/schemas/Lead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── POST /lead ────────────────────────────────────────────────────────────
+
+  /lead:
+    post:
+      tags: [Leads]
+      summary: Submit a new lead
+      description: |
+        Captures a lead from a client web form.
+
+        ### Always-required base fields
+        These four fields are **mandatory on every submission**, regardless of
+        which form source is used or what is configured in `POST /admin/forms`:
+
+        | Field | Validation |
+        |-------|------------|
+        | `firstName` | string, min 2 chars |
+        | `lastName` | string, min 1 char |
+        | `email` | valid email address |
+        | `phone` | exactly 10 digits (spaces stripped automatically) |
+
+        ### Optional base fields
+        | Field | Default | Notes |
+        |-------|---------|-------|
+        | `source` | — | Must match a source registered via `POST /admin/forms` |
+        | `country_code` | `+91` | Phone dial code prefix |
+        | `device_type` | — | Free-text, e.g. `"Mobile"` |
+
+        ### Custom fields (`custom_data`)
+        Any extra fields defined in the form's registered schema (via
+        `POST /admin/forms → fields`) must be sent **nested inside a
+        `custom_data` object** — not at the top level.
+
+        ```json
+        { "custom_data": { "rating": 5, "notes": "Interested" } }
+        ```
+
+        Unknown keys are rejected (`SCHEMA_VIOLATION`) when a schema is registered.
+
+        ### Processing steps
+        1. Base contact fields validated (name, email, 10-digit phone).
+        2. `source` checked against registered forms (`UNREGISTERED_SOURCE` if missing).
+        3. `custom_data` validated against the registered schema (`SCHEMA_VIOLATION` if invalid).
+        4. Lead written to `leads` table.
+        5. CRM sync (Zoho) fired in the background — non-blocking.
+        6. Request logged to `api_logs` regardless of outcome.
+
+        **Uniqueness**: `(email, source, website_id)` and `(phone, source, website_id)`
+        are unique. Duplicate submissions return `409 DUPLICATE_LEAD`.
+      operationId: createLead
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLeadRequest'
+            examples:
+              basic:
+                summary: Basic lead (no custom data)
+                value:
+                  firstName: "Amit"
+                  lastName: "Sharma"
+                  email: "amit@example.com"
+                  phone: "9876543210"
+                  country_code: "+91"
+                  source: "contact-form"
+                  device_type: "Mobile"
+              withCustomData:
+                summary: Lead with custom fields
+                value:
+                  firstName: "Priya"
+                  lastName: "Patel"
+                  email: "priya@example.com"
+                  phone: "9123456789"
+                  source: "Referral-register"
+                  custom_data:
+                    training_interest: true
+                    rating: 4
+      responses:
+        '200':
+          description: Lead captured successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Lead'
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Lead captured successfully"
+                    data:
+                      id: 42
+                      website_id: 1
+                      first_name: "Amit"
+                      last_name: "Sharma"
+                      email: "amit@example.com"
+                      phone: "9876543210"
+                      country_code: "+91"
+                      source: "contact-form"
+                      device_type: "Mobile"
+                      crm_status: false
+                      custom_data: {}
+                      created_at: "2026-02-25T10:30:00.000Z"
+        '400':
+          description: |
+            Validation failed. Possible `code` values:
+            - `INVALID_INPUT` — missing or malformed required field
+            - `UNREGISTERED_SOURCE` — `source` not registered via POST /admin/forms
+            - `SCHEMA_VIOLATION` — `custom_data` field failed schema check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                invalidInput:
+                  summary: Missing required field
+                  value:
+                    status: error
+                    message: "Invalid input: Phone must be exactly 10 digits"
+                    code: INVALID_INPUT
+                unregisteredSource:
+                  summary: Source not registered
+                  value:
+                    status: error
+                    message: "Form source 'new-form' is not registered for this website."
+                    code: UNREGISTERED_SOURCE
+                schemaViolation:
+                  summary: Custom data field type mismatch
+                  value:
+                    status: error
+                    message: "'rating' must be an integer"
+                    code: SCHEMA_VIOLATION
+        '409':
+          description: Lead already exists with this email/phone + source combination.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "This email or phone number is already registered."
+                    code: DUPLICATE_LEAD
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── POST /newsletter ──────────────────────────────────────────────────────
+
+  /newsletter:
+    post:
+      tags: [Newsletter]
+      summary: Subscribe an email address
+      description: |
+        Subscribes an email to the newsletter for this website.
+        - Upserts — if already subscribed, the `source` list is appended.
+        - Generates a unique `unsubscribe_token`.
+        - Sends a welcome email via the website's SMTP (or global fallback).
+      operationId: newsletterSubscribe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewsletterSubscribeRequest'
+            examples:
+              default:
+                value:
+                  email: "user@example.com"
+                  source: "homepage-footer"
+      responses:
+        '200':
+          description: Subscribed successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/NewsletterSubscriber'
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Subscribed successfully"
+                    data:
+                      id: 7
+                      email: "user@example.com"
+                      status: subscribed
+                      source: ["homepage-footer"]
+                      subscribed_at: "2026-02-25T10:30:00.000Z"
+        '400':
+          description: |
+            Validation failed. Possible `code` values:
+            - `INVALID_EMAIL` — email is missing or not a valid email address
+            - `ALREADY_SUBSCRIBED` — this email is already subscribed to this source for this website
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                invalidEmail:
+                  summary: Invalid email address
+                  value:
+                    status: error
+                    message: "Invalid email address"
+                    code: INVALID_EMAIL
+                alreadySubscribed:
+                  summary: Already subscribed to this source
+                  value:
+                    status: error
+                    message: "Already subscribed to this list."
+                    code: ALREADY_SUBSCRIBED
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ── POST /newsletter/unsubscribe ──────────────────────────────────────────
+
+  /newsletter/unsubscribe:
+    post:
+      tags: [Newsletter]
+      summary: Unsubscribe via token
+      description: >
+        Unsubscribes using the token delivered in the welcome email.
+        Sets `status = 'unsubscribed'` and records `unsubscribed_at`.
+      operationId: newsletterUnsubscribe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewsletterUnsubscribeRequest'
+            examples:
+              default:
+                value:
+                  token: "a1b2c3d4e5f6a7b8c9d0"
+      responses:
+        '200':
+          description: Unsubscribed successfully.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/NewsletterSubscriber'
+              examples:
+                default:
+                  value:
+                    status: success
+                    message: "Unsubscribed successfully"
+                    data:
+                      id: 7
+                      email: "user@example.com"
+                      status: unsubscribed
+                      unsubscribed_at: "2026-02-25T11:00:00.000Z"
+        '404':
+          description: Token not found or already unsubscribed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                default:
+                  value:
+                    status: error
+                    message: "Invalid token or subscriber not found."
+                    code: INVALID_TOKEN
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+# ─── Tags ─────────────────────────────────────────────────────────────────────
+
+tags:
+  - name: Public
+    description: No authentication required.
+  - name: Admin
+    description: |
+      Website provisioning and form schema management.
+      All endpoints in this group require the `x-admin-secret` header.
+  - name: Leads
+    description: Lead capture and post-submission custom data enrichment.
+  - name: Newsletter
+    description: Newsletter subscription management.
